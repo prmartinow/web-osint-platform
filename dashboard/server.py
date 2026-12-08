@@ -3,6 +3,7 @@ import base64
 import json
 import mimetypes
 import os
+import sys
 import posixpath
 import re
 import time
@@ -12,6 +13,10 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared import vector_contract
+
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -57,7 +62,7 @@ MEDIA_ROUTER_OPTIONAL = os.environ.get("MEDIA_ROUTER_OPTIONAL", "true").lower() 
 RESEARCH_SEARCH_TIMEOUT_SECONDS = int(os.environ.get("RESEARCH_SEARCH_TIMEOUT_SECONDS", "300"))
 RESEARCH_QUERY_EMBEDDING_PROMPT = os.environ.get(
     "RESEARCH_QUERY_EMBEDDING_PROMPT",
-    "Instruct: Given a web research query, retrieve relevant evidence passages that answer the query.\nQuery: ",
+    vector_contract.DEFAULT_QUERY_PROMPT,
 )
 
 MAX_LIMIT = 500
@@ -2149,7 +2154,11 @@ def embed_search_query(query, model="text"):
     return rows[0].get("embedding"), data
 
 
-def qdrant_vector_candidates(vector, vector_name, filters, branch_limit):
+def qdrant_vector_candidates(vector, vector_name, filters, branch_limit, collection_url, config, contract):
+    try:
+        vector_contract.verify(config, vector_name, contract, vector, "query")
+    except vector_contract.ContractError as exc:
+        raise DashboardError(409, str(exc)) from exc
     body = {
         "vector": {"name": vector_name, "vector": vector},
         "limit": branch_limit,
@@ -2157,10 +2166,11 @@ def qdrant_vector_candidates(vector, vector_name, filters, branch_limit):
         "with_vector": False,
     }
     qfilter = qdrant_filter(filters)
-    if qfilter:
-        body["filter"] = qfilter
+    qfilter = qfilter or {}
+    qfilter.setdefault("must", []).append({"key": "embedding_contract_id", "match": {"value": contract["id"]}})
+    body["filter"] = qfilter
     data = http_json_post(
-        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points/search",
+        collection_url + "/points/search",
         body,
         timeout=RESEARCH_SEARCH_TIMEOUT_SECONDS,
     )
@@ -2307,17 +2317,37 @@ def research_search(body):
 
     if mode in {"hybrid", "semantic", "visual", "precision"}:
         try:
-            vector_model = "vl" if mode == "visual" else "text"
-            started = time.perf_counter()
-            vector, embedding_meta = embed_search_query(query, vector_model)
-            timings_ms["query_embedding"] = elapsed_ms(started)
+            query_embeddings = {}
+            timings_ms["query_embedding"] = 0
+            try:
+                url, config = vector_contract.resolve_collection(QDRANT_URL, QDRANT_COLLECTION, RESEARCH_SEARCH_TIMEOUT_SECONDS)
+            except (OSError, ValueError, KeyError) as exc:
+                raise DashboardError(502, "Cannot verify the Qdrant collection") from exc
             vector_branches = ["text_dense", "ocr_dense", "caption_dense", "account_dense"]
             if mode == "visual":
                 vector_branches = ["vl_image_dense", "caption_dense", "ocr_dense", "text_dense"]
             for branch in vector_branches:
                 started = time.perf_counter()
                 try:
-                    rows, metadata = qdrant_vector_candidates(vector, branch, filters, branch_limit)
+                    if branch not in (config.get("metadata") or {}).get(vector_contract.METADATA_KEY, {}):
+                        raise DashboardError(409, f"No verified embedding contract for {branch}")
+                    model = "vl" if branch == "vl_image_dense" else "text"
+                    if model not in query_embeddings:
+                        before = time.perf_counter()
+                        try:
+                            query_embeddings[model] = embed_search_query(query, model)
+                        except DashboardError as exc:
+                            query_embeddings[model] = exc
+                        timings_ms["query_embedding"] += elapsed_ms(before)
+                    cached = query_embeddings[model]
+                    if isinstance(cached, DashboardError):
+                        raise cached
+                    vector, meta = cached
+                    if embedding_meta is None:
+                        embedding_meta = meta
+                    rows, metadata = qdrant_vector_candidates(
+                        vector, branch, filters, branch_limit, url, config, meta.get("embedding_contract")
+                    )
                     branch_counts[branch] = len(rows)
                     timings_ms[f"qdrant_{branch}"] = elapsed_ms(started)
                     trace.append({"branch": branch, "time": metadata.get("time"), "rows": len(rows)})

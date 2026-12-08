@@ -153,7 +153,8 @@ services:
 
   dashboard:
     build:
-      context: ../dashboard
+      context: ..
+      dockerfile: dashboard/Dockerfile
     container_name: ${WEB_OSINT_CONTAINER_PREFIX:-web-osint}-dashboard
     env_file:
       - ../.env

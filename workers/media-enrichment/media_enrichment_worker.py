@@ -30,6 +30,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from osint_paths import StorageRootError, ensure_dir, evidence_data_root, require_child_path  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from shared import vector_contract
+
+
 
 PRODUCER_NAME = "media-enrichment-worker"
 PRODUCER_VERSION = "v1"
@@ -764,13 +768,16 @@ def embed_vl_image(path: Path) -> dict[str, Any]:
     rows = data.get("data") or []
     if not rows:
         raise RuntimeError("local-inference VL response contained no vectors")
-    return {"vector": rows[0]["embedding"], "model": data.get("model", "Qwen3-VL-Embedding-8B"), "dimension": data.get("dimension", 0)}
+    return {"vector": rows[0]["embedding"], "model": data["model"], "contract": data.get("embedding_contract"), "dimension": data.get("dimension", 0)}
 
 
-def upsert_vl_qdrant(event: dict[str, Any], vector: list[float], vl_embedding_id: str, model_name: str) -> str:
+def upsert_vl_qdrant(event: dict[str, Any], vector: list[float], vl_embedding_id: str, model_name: str, contract: dict) -> str:
+    url, config = vector_contract.resolve_collection(QDRANT_URL, QDRANT_COLLECTION, REQUEST_TIMEOUT)
+    vector_contract.verify(config, VECTOR_NAME, contract, vector, "document")
     point_id = uuid_from("vl:" + vl_embedding_id)
     payload = {
         "point_kind": "media_vl_embedding",
+        "embedding_contract_id": contract["id"],
         "embedding_model": model_name,
         "embedding_vector_names": [VECTOR_NAME],
         "evidence_id": event.get("evidence_id"),
@@ -800,7 +807,7 @@ def upsert_vl_qdrant(event: dict[str, Any], vector: list[float], vl_embedding_id
     }
     body = {"points": [{"id": point_id, "vector": {VECTOR_NAME: vector}, "payload": payload}]}
     response = requests.put(
-        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points?wait=true",
+        url + "/points?wait=true",
         json=body,
         timeout=REQUEST_TIMEOUT,
     )
@@ -821,7 +828,7 @@ def handle_vl_event(producer: Producer, event: dict[str, Any]) -> None:
     vl_embedding_id = "vl_" + stable_hash(sha, "qwen3-vl", params_hash)[:24]
     prepared = prepare_vl_image(path, sha)
     embedding = embed_vl_image(prepared)
-    point_id = upsert_vl_qdrant(event, embedding["vector"], vl_embedding_id, embedding["model"])
+    point_id = upsert_vl_qdrant(event, embedding["vector"], vl_embedding_id, embedding["model"], embedding["contract"])
     manifest_path = ensure_dir(VL_ROOT / sha[:2]) / f"{vl_embedding_id}.json"
     manifest = {
         "vl_embedding_id": vl_embedding_id,

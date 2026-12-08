@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared import vector_contract
+
 
 
 CODE_ROOT = Path(os.environ.get("CODE_ROOT", Path(__file__).resolve().parents[1]))
@@ -75,21 +80,32 @@ def existing_vectors(collection_payload: dict) -> dict[str, dict[str, object]]:
     return vectors if isinstance(vectors, dict) else {}
 
 
-def create_collection(collection: str, vectors: dict[str, dict[str, object]]) -> None:
+def create_collection(collection: str, vectors: dict[str, dict[str, object]], contracts: dict) -> None:
     request(
         "PUT",
         f"/collections/{collection}",
         {
             "vectors": vectors,
             "on_disk_payload": True,
+            **({"metadata": {vector_contract.METADATA_KEY: contracts}} if contracts else {}),
         },
     )
     print(f"Created Qdrant collection: {collection}")
 
 
-def ensure_vector_schema(collection: str, desired_vectors: dict[str, dict[str, object]], env: dict[str, str]) -> None:
+def ensure_vector_schema(collection: str, desired_vectors: dict[str, dict[str, object]], env: dict[str, str], contracts: dict) -> None:
     current = request("GET", f"/collections/{collection}")
     current_vectors = existing_vectors(current)
+    metadata = current["result"]["config"].get("metadata") or {}
+    previous = metadata.get(vector_contract.METADATA_KEY, {})
+    if any(name in previous and previous[name] != pin for name, pin in contracts.items()):
+        raise SystemExit("A stored embedding contract differs. Rebuild in a separately named collection.")
+    if contracts and contracts != previous:
+        count = request("POST", f"/collections/{collection}/points/count", {"exact": True})
+        if count["result"]["count"]:
+            raise SystemExit("Cannot introduce new contracts into a populated collection. Backfill a new collection.")
+        if any(name not in contracts for name in previous):
+            raise SystemExit("Refusing to remove an existing vector contract")
     mismatches = []
     missing = {}
 
@@ -108,7 +124,7 @@ def ensure_vector_schema(collection: str, desired_vectors: dict[str, dict[str, o
         if points_count == 0 and env_bool(env, "QDRANT_RECREATE_EMPTY_ON_VECTOR_MISMATCH"):
             print(f"Recreating empty Qdrant collection {collection} because vector schema changed: {mismatches}")
             request("DELETE", f"/collections/{collection}")
-            create_collection(collection, desired_vectors)
+            create_collection(collection, desired_vectors, contracts)
             return
         details = "; ".join(
             f"{name}: current={current_spec} desired={desired}"
@@ -125,6 +141,8 @@ def ensure_vector_schema(collection: str, desired_vectors: dict[str, dict[str, o
         print(f"Added Qdrant named vectors to {collection}: {', '.join(sorted(missing))}")
     else:
         print(f"Qdrant vector schema is current: {collection}")
+    if contracts and contracts != previous:
+        request("PATCH", f"/collections/{collection}", {"metadata": {**metadata, vector_contract.METADATA_KEY: contracts}})
 
 
 def main() -> None:
@@ -134,16 +152,26 @@ def main() -> None:
     collection = os.environ.get("QDRANT_COLLECTION", "web_osint_evidence_v1")
     desired_vectors = vector_specs(env)
 
+    contracts_file = os.environ.get("QDRANT_EMBEDDING_CONTRACTS_FILE") or env.get("QDRANT_EMBEDDING_CONTRACTS_FILE")
+    contracts = json.loads(Path(contracts_file).read_text()) if contracts_file else {}
+    for name, contract in contracts.items():
+        if name not in desired_vectors or contract.get("dimensions") != desired_vectors[name]["size"]:
+            raise SystemExit(f"Embedding contract width differs from configured {name} schema")
+        for field in ("id", "document_prompt_hash", "query_prompt_hash"):
+            if not vector_contract.valid_digest(contract.get(field)):
+                raise SystemExit(f"Invalid {field} for {name} in contracts file")
+
     try:
-        ensure_vector_schema(collection, desired_vectors, env)
+        ensure_vector_schema(collection, desired_vectors, env, contracts)
         print(f"Qdrant collection exists: {collection}")
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             raise
-        create_collection(collection, desired_vectors)
+        create_collection(collection, desired_vectors, contracts)
 
     indexes = [
         ("evidence_id", "keyword"),
+        ("embedding_contract_id", "keyword"),
         ("source_kind", "keyword"),
         ("source_project", "keyword"),
         ("author_handle", "keyword"),

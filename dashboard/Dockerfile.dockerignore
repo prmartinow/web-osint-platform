@@ -1,0 +1,7 @@
+**
+!shared
+!shared/vector_contract.py
+!dashboard
+!dashboard/server.py
+!dashboard/static
+!dashboard/static/**

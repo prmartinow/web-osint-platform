@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
+from pathlib import Path
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,6 +16,10 @@ from urllib.parse import urlparse
 
 import requests
 from confluent_kafka import Consumer, KafkaError, Producer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from shared import vector_contract
+
 
 
 DEFAULT_TOPICS = [
@@ -312,7 +318,7 @@ def task_from_message(topic: str, key: str, event: dict[str, Any]) -> EvidenceTa
     return None
 
 
-def embed_texts(texts: list[str]) -> tuple[list[list[float]], str]:
+def embed_texts(texts: list[str]) -> dict:
     # Slow model API call: do not set an HTTP timeout. Progress/state comes from
     # local-inference /healthz guardrails and /metrics, not from client retries.
     response = requests.post(
@@ -322,11 +328,15 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]], str]:
     )
     response.raise_for_status()
     payload = response.json()
-    model_name = payload.get("model", "Qwen3-Embedding-8B")
-    return [item["embedding"] for item in payload["data"]], model_name
+    if [row["index"] for row in payload["data"]] != list(range(len(texts))):
+        raise ValueError("Invalid embedding row indices")
+    return payload
 
 
-def upsert_qdrant(task: EvidenceTask, vectors: dict[str, list[float]], model_name: str) -> None:
+def upsert_qdrant(task: EvidenceTask, vectors: dict[str, list[float]], model_name: str, contract: dict) -> None:
+    url, config = vector_contract.resolve_collection(QDRANT_URL, QDRANT_COLLECTION, REQUEST_TIMEOUT)
+    for name, vector in vectors.items():
+        vector_contract.verify(config, name, contract, vector, "document")
     body = {
         "points": [
             {
@@ -336,13 +346,14 @@ def upsert_qdrant(task: EvidenceTask, vectors: dict[str, list[float]], model_nam
                     **task.payload,
                     "embedded_at": now_iso(),
                     "embedding_model": model_name,
+                    "embedding_contract_id": contract["id"],
                     "embedding_vector_names": sorted(vectors.keys()),
                 },
             }
         ]
     }
     response = requests.put(
-        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points?wait=true",
+        url + "/points?wait=true",
         json=body,
         timeout=REQUEST_TIMEOUT,
     )
@@ -362,9 +373,11 @@ def handle_message(producer: Producer, topic: str, key: str, value: bytes) -> bo
         stats.incr("skipped")
         return True
 
-    vectors, model_name = embed_texts([item.text for item in task.vector_inputs])
+    embedded = embed_texts([item.text for item in task.vector_inputs])
+    model_name = embedded["model"]
+    vectors = [row["embedding"] for row in embedded["data"]]
     vector_map = {item.vector_name: vectors[idx] for idx, item in enumerate(task.vector_inputs)}
-    upsert_qdrant(task, vector_map, model_name)
+    upsert_qdrant(task, vector_map, model_name, embedded.get("embedding_contract"))
     audit = {
         "schema_version": "v1",
         "evidence_id": task.evidence_id,

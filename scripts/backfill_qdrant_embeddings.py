@@ -6,12 +6,17 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
 import time
 import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared import vector_contract
+
 
 
 def require_env(name: str) -> str:
@@ -136,7 +141,7 @@ def vector_name(row: dict[str, Any]) -> str:
     return "text_dense"
 
 
-def embed(texts: list[str]) -> tuple[list[list[float]], str]:
+def embed(texts: list[str]) -> dict:
     body = json.dumps({"model": "text", "inputs": texts, "normalize": True}).encode("utf-8")
     req = urllib.request.Request(
         LOCAL_INFERENCE_URL + "/embed",
@@ -150,15 +155,18 @@ def embed(texts: list[str]) -> tuple[list[list[float]], str]:
     )
     with urllib.request.urlopen(req) as response:
         payload = json.loads(response.read().decode("utf-8"))
-    model_name = payload.get("model", "Qwen3-Embedding-8B")
-    return [item["embedding"] for item in payload["data"]], model_name
+    if [row["index"] for row in payload["data"]] != list(range(len(texts))):
+        raise ValueError("Invalid embedding row indices")
+    return payload
 
 
-def upsert(rows: list[dict[str, Any]], vectors: list[list[float]], model_name: str) -> None:
+def upsert(rows: list[dict[str, Any]], vectors: list[list[float]], model_name: str, contract: dict) -> None:
+    url, config = vector_contract.resolve_collection(QDRANT_URL, QDRANT_COLLECTION, REQUEST_TIMEOUT)
     points = []
     embedded_at = now_iso()
     for row, vector in zip(rows, vectors, strict=True):
         name = vector_name(row)
+        vector_contract.verify(config, name, contract, vector, "document")
         points.append(
             {
                 "id": uuid_from(point_key(row)),
@@ -176,6 +184,7 @@ def upsert(rows: list[dict[str, Any]], vectors: list[list[float]], model_name: s
                     "posted_at_day": day_string(row.get("posted_at")),
                     "captured_at_day": day_string(row.get("captured_at")),
                     "embedding_model": model_name,
+                    "embedding_contract_id": contract["id"],
                     "embedding_vector_names": [name],
                     "embedded_at": embedded_at,
                 },
@@ -184,7 +193,7 @@ def upsert(rows: list[dict[str, Any]], vectors: list[list[float]], model_name: s
 
     body = json.dumps({"points": points}).encode("utf-8")
     req = urllib.request.Request(
-        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points?wait=true",
+        url + "/points?wait=true",
         data=body,
         method="PUT",
         headers={"Content-Type": "application/json"},
@@ -210,8 +219,10 @@ def main() -> int:
     started = time.time()
     for batch in chunks(rows, max(1, BATCH_SIZE)):
         texts = [clean_text(row.get("text")) for row in batch]
-        vectors, model_name = embed(texts)
-        upsert(batch, vectors, model_name)
+        embedded = embed(texts)
+        model_name = embedded["model"]
+        vectors = [row["embedding"] for row in embedded["data"]]
+        upsert(batch, vectors, model_name, embedded.get("embedding_contract"))
         completed += len(batch)
         elapsed = max(time.time() - started, 0.001)
         rate = completed / elapsed

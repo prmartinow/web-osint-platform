@@ -19,6 +19,8 @@ Verify synthetic writes and searches on an isolated Qdrant instance before produ
 
 The Go normalizer preserves capture-provided vectors in its evidence record. To project them to Qdrant, provide the matching local-inference `embedding_contract` from the document response, or `embedding_contracts` keyed by vector name for mixed model families. The normalizer resolves the physical index, checks the stored model ID, document prompt and width, and writes the verified contract IDs with the point. Unverified vectors leave the canonical capture and keyword indexing intact. Rejected projections increment `vector_write_errors` in normalizer stats.
 
+Set `NORMALIZER_QDRANT_COLLECTION` to route only the verified normalizer to its target alias. On legacy images whose capture materialization tolerates optional vector-write failures, `NORMALIZER_QDRANT_URL=projectors-only://disabled` prevents those writes from reaching a network endpoint. Test the running image with synthetic captures before using this setting. Independently configured projection workers can then produce vectors from canonical evidence.
+
 ## Provision a new or empty collection
 
 Set the normal inference and Qdrant endpoints. Probe only the lanes you intend to activate. The command uses synthetic input and can load the selected models.

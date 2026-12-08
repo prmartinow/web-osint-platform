@@ -120,8 +120,12 @@ def ensure_vector_schema(collection: str, desired_vectors: dict[str, dict[str, o
             mismatches.append((name, current_spec, desired))
 
     if mismatches:
-        points_count = int(current.get("result", {}).get("points_count") or 0)
-        if points_count == 0 and env_bool(env, "QDRANT_RECREATE_EMPTY_ON_VECTOR_MISMATCH"):
+        aliases = request("GET", "/aliases")["result"]["aliases"]
+        is_aliased = any(collection in (a["alias_name"], a["collection_name"]) for a in aliases)
+        if previous or is_aliased:
+            raise SystemExit("Pinned or aliased collection has a different vector schema. Stage a versioned replacement.")
+        exact_count = request("POST", f"/collections/{collection}/points/count", {"exact": True})
+        if exact_count["result"]["count"] == 0 and env_bool(env, "QDRANT_RECREATE_EMPTY_ON_VECTOR_MISMATCH"):
             print(f"Recreating empty Qdrant collection {collection} because vector schema changed: {mismatches}")
             request("DELETE", f"/collections/{collection}")
             create_collection(collection, desired_vectors, contracts)
@@ -169,6 +173,10 @@ def main() -> None:
             raise
         create_collection(collection, desired_vectors, contracts)
 
+    ensure_payload_indexes(collection)
+
+
+def ensure_payload_indexes(collection):
     indexes = [
         ("evidence_id", "keyword"),
         ("embedding_contract_id", "keyword"),

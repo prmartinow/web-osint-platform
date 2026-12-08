@@ -1,4 +1,4 @@
-module webosint/normalizer
+module xresearch/normalizer
 
 go 1.23.0
 

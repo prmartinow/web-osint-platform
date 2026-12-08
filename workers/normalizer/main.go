@@ -81,6 +81,7 @@ type app struct {
 	webDocsIndexed    atomic.Uint64
 	userInputsIndexed atomic.Uint64
 	labelsEmitted     atomic.Uint64
+	vectorWriteErrors atomic.Uint64
 }
 
 type captureEvent struct {
@@ -383,9 +384,7 @@ func (a *app) handlePost(ctx context.Context, ev captureEvent, msg kafka.Message
 		"quality":          firstMap(post, "quality"),
 		"raw":              post,
 	}
-	if post["vectors"] != nil {
-		observed["vectors"] = post["vectors"]
-	}
+	copyCaptureVectors(observed, post)
 	if err := a.publishObservedJSON(ctx, postsObserved, postID, observed); err != nil {
 		return err
 	}
@@ -437,7 +436,7 @@ func (a *app) handlePost(ctx context.Context, ev captureEvent, msg kafka.Message
 	if err := a.emitSemanticAnnotations(ctx, msg, row, observed); err != nil {
 		return err
 	}
-	_ = a.upsertQdrantIfVector(ctx, postID, observed)
+	a.projectCaptureVectors(ctx, postID, observed)
 	a.postsIndexed.Add(1)
 	return nil
 }
@@ -468,9 +467,7 @@ func (a *app) handleAccount(ctx context.Context, ev captureEvent, msg kafka.Mess
 		"entities":          entities,
 		"raw":               account,
 	}
-	if account["vectors"] != nil {
-		observed["vectors"] = account["vectors"]
-	}
+	copyCaptureVectors(observed, account)
 	if err := a.publishObservedJSON(ctx, accountsObserved, handle, observed); err != nil {
 		return err
 	}
@@ -509,7 +506,7 @@ func (a *app) handleAccount(ctx context.Context, ev captureEvent, msg kafka.Mess
 	if err := a.emitSemanticAnnotations(ctx, msg, row, observed); err != nil {
 		return err
 	}
-	_ = a.upsertQdrantIfVector(ctx, "account/"+handle, observed)
+	a.projectCaptureVectors(ctx, "account/"+handle, observed)
 	a.accountsIndexed.Add(1)
 	return nil
 }
@@ -542,9 +539,7 @@ func (a *app) handleMedia(ctx context.Context, ev captureEvent, msg kafka.Messag
 		"entities":         entities,
 		"raw":              media,
 	}
-	if media["vectors"] != nil {
-		observed["vectors"] = media["vectors"]
-	}
+	copyCaptureVectors(observed, media)
 	if err := a.publishObservedJSON(ctx, mediaObserved, mediaID, observed); err != nil {
 		return err
 	}
@@ -583,7 +578,7 @@ func (a *app) handleMedia(ctx context.Context, ev captureEvent, msg kafka.Messag
 	if err := a.emitSemanticAnnotations(ctx, msg, row, observed); err != nil {
 		return err
 	}
-	_ = a.upsertQdrantIfVector(ctx, "media/"+mediaID, observed)
+	a.projectCaptureVectors(ctx, "media/"+mediaID, observed)
 	a.mediaIndexed.Add(1)
 	return nil
 }
@@ -702,9 +697,7 @@ func (a *app) handleWebDocument(ctx context.Context, ev captureEvent, msg kafka.
 		"quality":          firstMap(document, "quality"),
 		"raw":              document,
 	}
-	if document["vectors"] != nil {
-		observed["vectors"] = document["vectors"]
-	}
+	copyCaptureVectors(observed, document)
 	if err := a.publishObservedJSON(ctx, webDocsObserved, evidenceID, observed); err != nil {
 		return err
 	}
@@ -757,7 +750,7 @@ func (a *app) handleWebDocument(ctx context.Context, ev captureEvent, msg kafka.
 	if err := a.emitSemanticAnnotations(ctx, msg, row, observed); err != nil {
 		return err
 	}
-	_ = a.upsertQdrantIfVector(ctx, evidenceID, observed)
+	a.projectCaptureVectors(ctx, evidenceID, observed)
 	a.webDocsIndexed.Add(1)
 	return nil
 }
@@ -799,9 +792,7 @@ func (a *app) handleUserInput(ctx context.Context, ev captureEvent, msg kafka.Me
 		"quality":          firstMap(input, "quality"),
 		"raw":              input,
 	}
-	if input["vectors"] != nil {
-		observed["vectors"] = input["vectors"]
-	}
+	copyCaptureVectors(observed, input)
 	if err := a.publishObservedJSON(ctx, userInputsObserved, evidenceID, observed); err != nil {
 		return err
 	}
@@ -852,7 +843,7 @@ func (a *app) handleUserInput(ctx context.Context, ev captureEvent, msg kafka.Me
 	if err := a.emitSemanticAnnotations(ctx, msg, row, observed); err != nil {
 		return err
 	}
-	_ = a.upsertQdrantIfVector(ctx, evidenceID, observed)
+	a.projectCaptureVectors(ctx, evidenceID, observed)
 	a.userInputsIndexed.Add(1)
 	return nil
 }
@@ -1102,14 +1093,19 @@ func (a *app) upsertQdrantIfVector(ctx context.Context, evidenceID string, obser
 	if len(vectors) == 0 {
 		return nil
 	}
+	collection, ids, err := a.vectorDestination(ctx, observed, vectors)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
-		"evidence_id":     evidenceID,
-		"source_project":  stringFromAny(observed["source_project"]),
-		"author_handle":   stringFromAny(observed["author_handle"]),
-		"canonical_url":   stringFromAny(observed["canonical_url"]),
-		"topics":          asStringSlice(observed["topics"]),
-		"entities":        entitiesFrom(observed["entities"]),
-		"captured_at_day": dayString(stringFromAny(observed["captured_at"])),
+		"embedding_contract_id": ids,
+		"evidence_id":           evidenceID,
+		"source_project":        stringFromAny(observed["source_project"]),
+		"author_handle":         stringFromAny(observed["author_handle"]),
+		"canonical_url":         stringFromAny(observed["canonical_url"]),
+		"topics":                asStringSlice(observed["topics"]),
+		"entities":              entitiesFrom(observed["entities"]),
+		"captured_at_day":       dayString(stringFromAny(observed["captured_at"])),
 	}
 	point := map[string]any{"id": uuidFrom(evidenceID), "vector": vectors, "payload": payload}
 	body := map[string]any{"points": []any{point}}
@@ -1117,7 +1113,7 @@ func (a *app) upsertQdrantIfVector(ctx context.Context, evidenceID string, obser
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, a.cfg.QdrantURL+"/collections/"+a.cfg.QdrantColl+"/points?wait=true", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, collection+"/points?wait=true", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
@@ -1151,6 +1147,7 @@ func (a *app) serveHTTP() {
 			"web_documents_indexed": a.webDocsIndexed.Load(),
 			"user_inputs_indexed":   a.userInputsIndexed.Load(),
 			"labels_emitted":        a.labelsEmitted.Load(),
+			"vector_write_errors":   a.vectorWriteErrors.Load(),
 			"emit_observed_topics":  a.cfg.EmitObserved,
 		})
 	})
